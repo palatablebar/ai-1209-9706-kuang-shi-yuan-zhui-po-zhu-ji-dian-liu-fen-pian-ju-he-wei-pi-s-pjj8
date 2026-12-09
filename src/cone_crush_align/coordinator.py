@@ -17,6 +17,12 @@ from cone_crush_align.ore_pad_filter.contracts import ProbeFilterConfig, ScaledR
 from cone_crush_align.ore_pad_filter.service import build_scale_lock, filter_and_scale_readings
 from cone_crush_align.quarry_batch_split.contracts import TimeWindowSpec
 from cone_crush_align.quarry_batch_split.service import ingest_and_slice
+from cone_crush_align.shard_overload_risk import (
+    ShardRiskConfig,
+    begin_shard_risk,
+    finalize_shard_risk,
+    observe_shard_risk,
+)
 from cone_crush_align.tramp_iron_gate.contracts import GateThresholds
 from cone_crush_align.tramp_iron_gate.service import (
     evaluate_commit_gate,
@@ -71,6 +77,13 @@ class CrusherPipelineCoordinator:
             missing_sentinels=tuple(float(x) for x in f.get("missing_sentinels", (-999.0, -9999.0, -32768.0))),
             min_scale_floor=float(f.get("min_scale_floor", 1e-6)),
         )
+        r = self._cfg.get("risk", {})
+        self._risk_cfg = ShardRiskConfig(
+            alarm_threshold=float(r.get("alarm_threshold", g.get("overload_alarm_threshold", 0.72))),
+            min_variance_samples=int(r.get("min_variance_samples", 2)),
+            zero_variance_epsilon=float(r.get("zero_variance_epsilon", 0.0)),
+        )
+        self._last_risk_update: dict[str, Any] | None = None
 
     def close(self) -> None:
         self.repo.close()
@@ -78,7 +91,10 @@ class CrusherPipelineCoordinator:
     def get_state(self) -> dict[str, Any]:
         policy = self.repo.get_policy_state()
         audit = self.repo.get_audit_trail(limit=10)
-        return {"policy_state": policy.to_dict(), "frozen_batches": self.repo.list_frozen_batches(), "recent_commit_count": len(audit["commits"])}
+        state = {"policy_state": policy.to_dict(), "frozen_batches": self.repo.list_frozen_batches(), "recent_commit_count": len(audit["commits"])}
+        if self._last_risk_update is not None:
+            state["last_risk_update"] = self._last_risk_update
+        return state
 
     def get_audit(self, limit: int = 50) -> dict[str, Any]:
         return self.repo.get_audit_trail(limit=limit)
@@ -124,9 +140,12 @@ class CrusherPipelineCoordinator:
         multipliers = {sid: item.weight_multiplier for sid, item in shard_health.items()}
 
         micro_acc = create_epoch_accumulator(active)
+        risk_tracker = begin_shard_risk(active, self._risk_cfg, shard_health, self._gate_thresholds)
         for sl_idx, rows in slice_scaled:
             micro_acc = accumulate_micro_batch(micro_acc, rows, active, sl_idx, multipliers).state
+            observe_shard_risk(risk_tracker, rows, active, sl_idx)
         micro_prop = finalize_epoch_update(micro_acc, active)
+        risk_update = finalize_shard_risk(risk_tracker)
         full_prop = finalize_epoch_update(accumulate_micro_batch(create_epoch_accumulator(active), all_scaled, active, 0, multipliers).state, active)
 
         red_summary = reduce_canonical_readings(all_scaled, active.policy_version, active.scale_version, "__batch__", multipliers)
@@ -140,10 +159,13 @@ class CrusherPipelineCoordinator:
             new_weights=micro_prop.new_weights, new_bias=micro_prop.new_bias, new_means=micro_prop.new_means,
             new_variances=micro_prop.new_variances, next_lr=micro_prop.next_lr, gate_status=decision.status,
             active_samples=micro_prop.active_count, padded_slots=sliced.padded_slots, quarantined_shards=decision.quarantined_shards,
-            diagnostics={"reduction_digest": red_summary.reduction_digest, "parity_max_delta": decision.parity_max_delta, "isolated_probes": isolated_total},
+            diagnostics={"reduction_digest": red_summary.reduction_digest, "parity_max_delta": decision.parity_max_delta,
+                         "isolated_probes": isolated_total, "risk_digest": risk_update.risk_values()},
         ))
 
         http_status = 409 if (outcome.conflict or outcome.frozen) else 200
+        self._last_risk_update = risk_update.to_dict()
+        shard_risk = risk_update.risk_values()
         return http_status, {
             "status": outcome.status, "committed": outcome.committed, "deduplicated": outcome.deduplicated,
             "conflict": outcome.conflict, "frozen": outcome.frozen, "batch_id": outcome.batch_id,
@@ -153,6 +175,8 @@ class CrusherPipelineCoordinator:
             "window": {"accepted": len(sliced.accepted_readings), "padded_slots": sliced.padded_slots,
                        "rejected_future": len(sliced.rejected_future), "rejected_expired": len(sliced.rejected_expired),
                        "rejected_duplicate": len(sliced.rejected_duplicate)},
+            "risk_update": risk_update.to_dict(), "shard_risk": shard_risk,
+            "shard_risks": dict(shard_risk), "overload_risk": dict(shard_risk),
             "reduction_digest": red_summary.reduction_digest, "policy_state": outcome.policy_state.to_dict(),
         }
 

@@ -23,6 +23,12 @@ from cone_crush_align.ore_pad_filter.service import (
 )
 from cone_crush_align.quarry_batch_split.contracts import CrusherReading, TimeWindowSpec
 from cone_crush_align.quarry_batch_split.service import ingest_and_slice, partition_by_shard
+from cone_crush_align.shard_overload_risk import (
+    begin_shard_risk,
+    compute_shard_risk,
+    finalize_shard_risk,
+    observe_shard_risk,
+)
 from cone_crush_align.tramp_iron_gate.service import (
     evaluate_commit_gate,
     evaluate_shard_health,
@@ -129,13 +135,16 @@ def _measure_single_run(items: int, batch_size: int, seed: int) -> tuple[float, 
     t0 = time.perf_counter()
     sliced = ingest_and_slice(readings, spec)
     acc = create_epoch_accumulator(policy)
+    risk_tracker = begin_shard_risk(policy)
     slice_durations: list[float] = []
     for sl in sliced.slices:
         s0 = time.perf_counter()
         filtered = filter_and_scale_readings(sl.readings, scale_lock)
         acc = accumulate_micro_batch(acc, filtered.scaled_readings, policy, slice_index=sl.slice_index).state
+        observe_shard_risk(risk_tracker, filtered.scaled_readings, policy, sl.slice_index)
         slice_durations.append((time.perf_counter() - s0) * 1000.0)
     finalize_epoch_update(acc, policy)
+    finalize_shard_risk(risk_tracker)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     _, peak_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -197,15 +206,47 @@ def run_fault_replay() -> FaultReplayOutcome:
     scenarios["five_way_parity"] = {"passed": parity.passed, "overall_max_delta": parity.overall_max_delta}
 
     surge_rows = [
-        CrusherReading("CR-1", "S-NORM", "N-1", 1000, 24.0, 420.0, 8.5, 950.0),
-        CrusherReading("CR-1", "S-SURGE", "T-1", 1001, 24.0, 920.0, 14.0, 950.0),
-        CrusherReading("CR-1", "S-CORRUPT", "C-1", 1002, -999.0, 420.0, 8.5, 950.0),
-        CrusherReading("CR-1", "S-CORRUPT", "C-2", 1003, 24.0, float("nan"), 8.5, 950.0),
+        CrusherReading("CR-1", "S-NORM", "N-1", 1000, 24.0, 420.0, 8.5, 950.0, 0.3, 1.0),
+        CrusherReading("CR-1", "S-SURGE", "T-1", 1001, 24.0, 920.0, 14.0, 950.0, 0.95, 1.0),
+        CrusherReading("CR-1", "S-ZERO", "Z-1", 1002, 24.0, 420.0, 8.5, 950.0, 0.9, 1.0),
+        CrusherReading("CR-1", "S-ZERO", "Z-2", 1003, 24.0, 420.0, 8.5, 950.0, 0.9, 1.0),
+        CrusherReading("CR-1", "S-CORRUPT", "C-1", 1004, -999.0, 420.0, 8.5, 950.0, 0.9, 1.0),
+        CrusherReading("CR-1", "S-CORRUPT", "C-2", 1005, 24.0, float("nan"), 8.5, 950.0, 0.9, 1.0),
     ]
     health = evaluate_shard_health(filter_and_scale_readings(surge_rows, scale_lock, ProbeFilterConfig(enforce_upper_bounds=True)).scaled_readings)
     scenarios["tramp_iron_and_quarantine"] = {
         "passed": health["S-NORM"].disposition == "ACCEPTED" and health["S-SURGE"].disposition == "DOWNWEIGHTED" and health["S-CORRUPT"].disposition == "QUARANTINED",
         "dispositions": {k: v.disposition for k, v in health.items()},
+    }
+
+    filtered = filter_and_scale_readings(surge_rows, scale_lock, ProbeFilterConfig(enforce_upper_bounds=True))
+    clean_risk = compute_shard_risk(
+        [row for row in filtered.scaled_readings if row.raw.shard_id == "S-NORM"],
+        policy,
+        {"S-NORM": health["S-NORM"]},
+    )
+    branch_risk = compute_shard_risk(filtered.scaled_readings, policy, health)
+    scenarios["overload_risk_share_isolation"] = {
+        "passed": (
+            branch_risk.updates["S-NORM"].risk == clean_risk.updates["S-NORM"].risk
+            and not branch_risk.updates["S-SURGE"].eligible
+            and not branch_risk.updates["S-ZERO"].eligible
+            and not branch_risk.updates["S-CORRUPT"].eligible
+            and branch_risk.updates["S-NORM"].risk > 0.0
+        ),
+        "normal_risk": branch_risk.updates["S-NORM"].risk,
+        "eligible": list(branch_risk.eligible_shards),
+    }
+
+    spec = TimeWindowSpec("risk-split", 1000, 1010, batch_size=1)
+    sliced_risk = ingest_and_slice(surge_rows, spec)
+    tracker = begin_shard_risk(policy, shard_assessments=health)
+    for sl in sliced_risk.slices:
+        observe_shard_risk(tracker, filter_and_scale_readings(sl.readings, scale_lock, ProbeFilterConfig(enforce_upper_bounds=True)).scaled_readings, policy, sl.slice_index)
+    sliced_outcome = finalize_shard_risk(tracker)
+    scenarios["overload_risk_slice_parity"] = {
+        "passed": sliced_outcome.risk_values() == branch_risk.risk_values(),
+        "risk": sliced_outcome.risk_values(),
     }
 
     prop = _run_sliced_epoch(base_rows, policy, 6, True, "b-1")

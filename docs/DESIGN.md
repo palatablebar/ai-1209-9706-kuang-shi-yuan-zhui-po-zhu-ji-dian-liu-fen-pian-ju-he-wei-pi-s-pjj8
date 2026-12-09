@@ -11,11 +11,14 @@
 3. `crusher_canonical_red`：基于双双精度（high-low 误差补偿对）与规范样本键排序的确定性分片及微批归约累加器。
 4. `liner_wear_accum`：衬板磨损期特征尺度指数加权锁定（仅在提交边界更新）、未归一化微批梯度累积、L2 范数裁剪与学习率衰减步进。
 5. `tramp_iron_gate`：过铁瞬时电流尖峰重尾降权与异常损坏分片隔离裁决、跨批数值等价对拍、版本一致性与冻结批次阻断门控。
-6. `crusher_wal_repo`：SQLite WAL 参数账本、策略/尺度版本快照、检查点保存、`BEGIN IMMEDIATE` 乐观锁修订校验、幂等提交、版本回滚与迟到批次撤回冻结。
-7. `crush_parity_cli`：五态等价验证器（逐条 / 微批 / 全批 / 乱序 / 分片）、故障样本回放器与 `tracemalloc` 线性复杂度基准测试。
+6. `shard_overload_risk`：批次入口逐工位过载风险更新。以锁定策略绑定同一版本快照，按工位增量累加 `sample_weight` 与加权 `overload_label`，用 `math.fsum` 归约；同时判定哪些工位可以合用读数（`NORMAL` 工位入池，过铁、零方差、损坏与无有效读数工位出池），并把合用可能掩盖的单机风险标记为 `masked`。
+7. `crusher_wal_repo`：SQLite WAL 参数账本、策略/尺度版本快照、检查点保存、`BEGIN IMMEDIATE` 乐观锁修订校验、幂等提交、版本回滚与迟到批次撤回冻结。
+8. `crush_parity_cli`：五态等价验证器（逐条 / 微批 / 全批 / 乱序 / 分片）、故障样本回放器与 `tracemalloc` 线性复杂度基准测试。
 
 ## 跨模块状态与版本传播
 
 - `crusher_wal_repo` 维护当前生效的 `policy_version`、`scale_version`、乐观锁 `revision`、模型权重及冻结批次集合。
 - 每次批处理执行前，`ore_pad_filter`、`crusher_canonical_red` 与 `liner_wear_accum` 共同绑定同一份不可变的策略与特征尺度快照，避免微批内部尺度漂移破坏批间等价性。
+- 批次入口按 `tramp_iron_gate` 的分片健康评估结果驱动 `shard_overload_risk`：过铁（`DOWNWEIGHTED`）、零方差（连续读数特征无变化）、损坏（`QUARANTINED`）与无有效读数（`NO_ACTIVE`）工位不参与合用池，因此不会带偏正常工位的风险更新；正常工位共享同一个池化风险值。分批与整批输入按工位累加同一组加权贡献并按 `math.fsum` 归约，风险值逐位一致。
+- 合用能稳住稀疏读数下的预警，却可能掩住单机风险：每次更新同时保留 `local_risk` 与 `exposure`，当某工位本地风险越过 `alarm_threshold` 而池化风险未越过时记入 `masked_shards`，其有效 `risk` 保持本地值并触发告警。
 - `tramp_iron_gate` 校验待提交提案与账本当前活动版本、修订号及冻结列表的一致性；若期间发生版本回滚或迟到分片撤回，陈旧计算结果将被标记为 `FROZEN_STALE` 并拒绝落盘。

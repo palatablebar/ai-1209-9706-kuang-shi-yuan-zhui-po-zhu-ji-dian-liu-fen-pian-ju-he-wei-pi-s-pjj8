@@ -18,7 +18,7 @@
 ## CLI 子命令
 
 入口：`python3 -m cone_crush_align.cli`
-- `demo`：运行标准多台圆锥破微批对齐主流程并输出诊断 JSON。
+- `demo`：运行标准多台圆锥破微批对齐主流程并输出诊断 JSON（含批次入口各工位过载风险更新）。
 - `bench --items <N> --batch-size <B>`：运行线性吞吐、P95 时延与 `tracemalloc` 峰值内存基准。
 - `fault-replay`（别名 `fuzz`）：回放大偏移抵消、零方差保护、填充隔离、未来时间窗拦截、五态等价、过铁降权与回滚撤回冻结场景。
 - `serve --host <H> --port <P> [--db <PATH>]`：启动内置标准库 HTTP 服务。
@@ -28,7 +28,7 @@
 - `GET /healthz`：健康检查，返回 `200` 与当前服务及账本状态摘要。
 - `GET /routes`：返回全部已注册路由与方法说明。
 - `GET /api/v1/crusher/state`：查询当前策略版本、尺度版本、乐观锁修订号、模型参数及冻结/已提交批次计数。
-- `POST /api/v1/crusher/batches`：提交遥测批次并执行分片微批对齐与提交；支持 `expected_revision`、`policy_version`、`scale_version` 校验，冲突返回 `409`，非法输入返回 `400`。
+- `POST /api/v1/crusher/batches`：提交遥测批次并执行分片微批对齐、各工位过载风险更新与提交；支持 `expected_revision`、`policy_version`、`scale_version` 校验，冲突返回 `409`，非法输入返回 `400`。响应新增 `risk_update`（各工位 `risk` / `shared_risk` / `local_risk` / `eligible` / `reason`，以及 `eligible_shards`、`excluded_shards`、`masked_shards`、`alarm_shards`）与扁平的 `shard_risk`。
 - `POST /api/v1/crusher/policies/rollback`：执行版本回滚或迟到批次撤回并冻结受影响批次，冲突返回 `409`。
 - `GET /api/v1/crusher/audit`：查询提交账本、检查点快照与审计事件流水。
 - 未定义路由统一返回 `404`。

@@ -36,5 +36,10 @@
     "parity_tol": 1e-9,
     "quarantine_parity_tol": 1e-5,
     "overload_alarm_threshold": 0.72
+  },
+  "risk": {
+    "alarm_threshold": 0.72,
+    "min_variance_samples": 2,
+    "zero_variance_epsilon": 0.0
   }
 }
